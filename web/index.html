@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SpectraC6 Studio — ESP32-C6 Multi-Protocol Spectrum &amp; SQLite Monitor</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.js"></script>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">C6</div>
+        <div>
+          <h1>SpectraC6 Studio</h1>
+          <p>ESP32-C6 SuperMini &bull; Wi-Fi 6, BLE 5.3, Zigbee &amp; Thread/Matter Monitor + SQLite History</p>
+        </div>
+      </div>
+      <nav class="nav-tabs">
+        <button class="tab-btn active" data-view="live">Live Monitor</button>
+        <button class="tab-btn" data-view="history">SQLite History</button>
+        <button class="tab-btn" data-view="flash">USB Flasher &amp; OTA</button>
+      </nav>
+    </header>
+
+    <section class="source-bar">
+      <input type="text" id="stationUrl" value="http://c6-scanner.local" placeholder="http://c6-scanner.local or IP">
+      <button class="btn" id="btnPollOnce">Fetch Station</button>
+      <button class="btn btn-sec" id="btnAutoPoll">Auto Poll: Off</button>
+      <button class="btn btn-purple" id="btnSerial">Connect USB Serial</button>
+      <label class="btn btn-sec" for="jsonFileInput" style="cursor:pointer;">Import JSON</label>
+      <input type="file" id="jsonFileInput" accept=".json,application/json" hidden>
+      <button class="btn btn-sec" id="btnPasteJson">Paste JSON</button>
+      <button class="btn btn-sec" id="btnLoadDemo">Demo Data</button>
+      <button class="btn btn-green" id="btnExportJson">Export JSON</button>
+      <span class="status-pill"><span class="dot" id="connDot"></span><span id="connStatus">Ready (SQLite active)</span></span>
+    </section>
+
+    <div class="notice" id="mixedContentNotice"></div>
+
+    <!-- ==================== VIEW 1: LIVE MONITOR ==================== -->
+    <main id="view-live" class="view active">
+      <div class="dropzone" id="dropzone">
+        Drop a <code>spectrac6-*.json</code> export from <code>http://c6-scanner.local/</code> here, connect via <strong>USB Serial</strong>, or load Demo Data.
+      </div>
+
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Wi-Fi APs (CH 1–13)</div>
+          <div class="kpi-val" id="kWifi">0</div>
+          <div class="kpi-sub" id="kWifiSub">Wi-Fi 6: 0 &bull; Wi-Fi 4: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">BLE Devices</div>
+          <div class="kpi-val" id="kBle">0</div>
+          <div class="kpi-sub" id="kBleSub">BLE 5.x: 0 &bull; BLE 4.x: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Zigbee / Thread / Matter</div>
+          <div class="kpi-val" id="k154">0</div>
+          <div class="kpi-sub" id="k154Sub">Zigbee: 0 &bull; Thread/Matter: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Environmental Sensors</div>
+          <div class="kpi-val" id="kSensors">0</div>
+          <div class="kpi-sub" id="kMeta">No station data yet</div>
+        </div>
+      </section>
+
+      <section class="grid-2">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>2.4 GHz Wi-Fi Congestion (CH 1–13)</h2>
+          </div>
+          <div class="chart" id="wifiChart"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-header">
+            <h2>IEEE 802.15.4 Activity (CH 11–26: Zigbee &amp; Thread/Matter)</h2>
+          </div>
+          <div class="chart" id="z154Chart"></div>
+        </div>
+      </section>
+
+      <section class="panel" id="sensorPanel">
+        <div class="panel-header">
+          <h2>Environmental Sensors (Xiaomi / Qingping / PVVX)</h2>
+          <span class="mono" id="sensorHint" style="color:var(--muted);">Auto-logged to SQLite on every scan</span>
+        </div>
+        <div class="sensor-cards" id="sensorCards">
+          <p style="color:var(--muted);font-size:0.85rem;">No environmental sensor packets in current snapshot.</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Zigbee &amp; Thread / Matter (IEEE 802.15.4 Nodes)</h2>
+          <input type="text" class="search-input" id="filter154" placeholder="Filter PAN, channel, protocol...">
+        </div>
+        <table>
+          <thead>
+            <tr><th>CH</th><th>Protocol</th><th>Frame Type</th><th>PAN ID</th><th>Src</th><th>Dst</th><th>RSSI</th><th>LQI</th><th>Packets</th></tr>
+          </thead>
+          <tbody id="tbl154"></tbody>
+        </table>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Nearby Wi-Fi Networks</h2>
+          <input type="text" class="search-input" id="filterWifi" placeholder="Filter SSID, BSSID, Wi-Fi 6...">
+        </div>
+        <table>
+          <thead>
+            <tr><th>CH</th><th>RSSI</th><th>Standard</th><th>SSID</th><th>BSSID</th></tr>
+          </thead>
+          <tbody id="tblWifi"></tbody>
+        </table>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Nearby Bluetooth Low Energy (BLE) Devices</h2>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <label style="font-size:0.8rem;color:var(--muted);display:flex;align-items:center;gap:5px;">
+              <input type="checkbox" id="onlySensors"> Env Sensors Only
+            </label>
+            <input type="text" class="search-input" id="filterBle" placeholder="Filter vendor, MAC, sensor...">
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>RSSI</th><th>Version</th><th>Vendor</th><th>Type / Sensor</th><th>Name</th><th>MAC</th></tr>
+          </thead>
+          <tbody id="tblBle"></tbody>
+        </table>
+      </section>
+    </main>
+
+    <!-- ==================== VIEW 2: SQLITE HISTORY ==================== -->
+    <main id="view-history" class="view">
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Known Wi-Fi APs (All Time)</div>
+          <div class="kpi-val" id="dbWifiCount">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Logged Sensor Readings</div>
+          <div class="kpi-val" id="dbSensorCount">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Known 802.15.4 Nodes</div>
+          <div class="kpi-val" id="db154Count">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">SQLite Storage</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">
+            <button class="btn btn-green" id="btnDbDownload">Export .sqlite</button>
+            <label class="btn btn-sec" for="dbFileInput" style="cursor:pointer;">Import .sqlite</label>
+            <input type="file" id="dbFileInput" accept=".sqlite,.db" hidden>
+            <button class="btn btn-danger" id="btnDbReset">Reset</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Environmental Sensor History (Xiaomi / Qingping / ATC)</h2>
+          <select id="sensorSelect"></select>
+        </div>
+        <svg class="svg-chart" id="sensorChart" viewBox="0 0 800 240" preserveAspectRatio="none"></svg>
+        <table>
+          <thead>
+            <tr><th>Recorded At</th><th>MAC</th><th>Name</th><th>Temp (°C)</th><th>Humidity (%)</th><th>Battery</th><th>RSSI</th></tr>
+          </thead>
+          <tbody id="dbSensorRows"></tbody>
+        </table>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>All Seen Wi-Fi Networks (SQLite Registry)</h2>
+          <input type="text" class="search-input" id="dbWifiFilter" placeholder="Search SSID or BSSID...">
+        </div>
+        <table>
+          <thead>
+            <tr><th>SSID</th><th>BSSID</th><th>CH</th><th>Standard</th><th>Last RSSI</th><th>Peak RSSI</th><th>Seen</th><th>First Seen</th><th>Last Seen</th></tr>
+          </thead>
+          <tbody id="dbWifiRows"></tbody>
+        </table>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>All Seen Zigbee &amp; Thread / Matter Nodes</h2>
+        </div>
+        <table>
+          <thead>
+            <tr><th>Protocol</th><th>CH</th><th>PAN ID</th><th>Source</th><th>Type</th><th>Last RSSI</th><th>LQI</th><th>Packets</th><th>Last Seen</th></tr>
+          </thead>
+          <tbody id="db154Rows"></tbody>
+        </table>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>SQLite Query Console</h2>
+          <div class="subtabs">
+            <button class="subtab sql-preset" data-sql="SELECT ssid, bssid, channel, gen, last_rssi, seen_count, last_seen FROM wifi_networks ORDER BY last_seen DESC LIMIT 50;">Recent Wi-Fi</button>
+            <button class="subtab sql-preset" data-sql="SELECT mac, name, ROUND(AVG(temp_c),2) AS avg_temp, ROUND(AVG(humidity),1) AS avg_hum, COUNT(*) AS samples FROM sensor_readings GROUP BY mac;">Sensor Averages</button>
+            <button class="subtab sql-preset" data-sql="SELECT protocol, channel, pan_id, src_addr, packet_count, last_seen FROM ieee154_nodes ORDER BY last_seen DESC;">802.15.4 Nodes</button>
+          </div>
+        </div>
+        <textarea class="sql-box" id="sqlInput">SELECT ssid, bssid, channel, gen, last_rssi, seen_count, last_seen FROM wifi_networks ORDER BY last_seen DESC LIMIT 50;</textarea>
+        <button class="btn" id="btnRunSql">Run SQL Query</button>
+        <div id="sqlResult" style="margin-top:12px;overflow-x:auto;"></div>
+      </section>
+    </main>
+
+    <!-- ==================== VIEW 3: USB FLASHER & OTA ==================== -->
+    <main id="view-flash" class="view">
+      <section class="flash-card">
+        <div class="flash-box">
+          <h3>Flash ESP32-C6 SuperMini over USB</h3>
+          <p>
+            Initial flashing (or switching from the default 1.25 MB partition table to the
+            <strong>1.9 MB <code>min_spiffs</code> OTA layout</strong>) can be done directly from Chrome or Edge over USB-C.
+          </p>
+          <div style="margin:16px 0;">
+            <esp-web-install-button manifest="firmware/manifest.json">
+              <button slot="activate" class="btn">Install SpectraC6 over USB</button>
+              <span slot="unsupported" style="color:#fca5a5;font-size:0.85rem;">
+                Web Serial is required. Please open this page in desktop Chrome or Edge.
+              </span>
+            </esp-web-install-button>
+          </div>
+          <p id="latestVersionInfo" class="mono">Checking latest release metadata...</p>
+          <ol>
+            <li>Plug your ESP32-C6 SuperMini into USB-C.</li>
+            <li>If the port doesn't appear, hold <strong>BOOT (GPIO9)</strong>, tap <strong>RST</strong>, then release BOOT.</li>
+            <li>Click <strong>Install SpectraC6 over USB</strong> and choose the USB JTAG/serial debug unit.</li>
+          </ol>
+        </div>
+
+        <div class="flash-box">
+          <h3>Over-The-Air (OTA) Firmware Updates</h3>
+          <p>
+            Once your ESP32-C6 is running the <code>min_spiffs</code> build, future firmware updates published on
+            <a href="https://github.com/kreier/esp32-c6/releases" target="_blank" rel="noopener" style="color:var(--accent);">GitHub Releases</a>
+            can be installed without a USB cable:
+          </p>
+          <ol>
+            <li>Open your station portal at <code>http://c6-scanner.local/</code>.</li>
+            <li>Click <strong>Update Firmware</strong> (triggers <code>/api/ota/github</code> on the ESP32-C6).</li>
+            <li>The RGB LED turns yellow/white while downloading the new <code>.bin</code> into the second 1.9 MB OTA slot and automatically reboots.</li>
+          </ol>
+          <h3 style="margin-top:16px;">BOOT Button (GPIO9)</h3>
+          <p>Hold the onboard <strong>BOOT</strong> button for <strong>3 seconds</strong> at any time to enter Wi-Fi Captive Portal configuration mode (<code>C6-Spectrum-Setup</code> at <code>192.168.4.1</code>).</p>
+        </div>
+      </section>
+
+      <section class="panel" style="margin-top:18px;">
+        <h2>Onboard RGB LED Status Guide (GPIO8)</h2>
+        <div class="led-legend">
+          <div class="led-item"><span class="led-swatch" style="background:#22d3ee;"></span><span><strong>Cyan:</strong> Wi-Fi CH 1–13 Scan</span></div>
+          <div class="led-item"><span class="led-swatch" style="background:#3b82f6;"></span><span><strong>Blue:</strong> BLE 4.x/5.x Scan</span></div>
+          <div class="led-item"><span class="led-swatch" style="background:#c084fc;"></span><span><strong>Magenta:</strong> Zigbee / Thread 802.15.4</span></div>
+          <div class="led-item"><span class="led-swatch" style="background:#22c55e;"></span><span><strong>Green:</strong> Connected / Idle</span></div>
+          <div class="led-item"><span class="led-swatch" style="background:#f59e0b;"></span><span><strong>Amber (Pulse):</strong> Wi-Fi Setup Portal</span></div>
+          <div class="led-item"><span class="led-swatch" style="background:#fde047;"></span><span><strong>Yellow/White:</strong> OTA Flashing</span></div>
+          <div class="led-item"><span class="led-swatch" style="background:#ef4444;"></span><span><strong>Red:</strong> Error / Boot Hold Ack</span></div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <a href="https://github.com/kreier/esp32-c6" target="_blank" rel="noopener">github.com/kreier/esp32-c6</a>
+      &bull; MIT License &bull; SpectraC6 Station &amp; Studio
+    </footer>
+  </div>
+
+  <script src="db.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

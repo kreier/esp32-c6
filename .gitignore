@@ -53,3 +53,8 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# Local build & generated release artifacts
+build/
+release-assets/
+web/firmware/*.bin

@@ -3,33 +3,256 @@
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#include <WiFiClientSecure.h>
+#include <Update.h>
 #include <esp_wifi.h>
-#include <BLEDevice.h>
-#include <BLEScan.h>
-#include <BLEAdvertisedDevice.h>
+#include <esp_ota_ops.h>
+#include <BLE.h>
+#include "SpectraTypes.h"
+
+extern "C" {
+  #include "esp_ieee802154.h"
+}
 
 // ===================== CONFIGURATION =====================
-const char* MDNS_HOST        = "c6-scanner";        // http://c6-scanner.local
-const char* AP_SETUP_SSID    = "C6-Spectrum-Setup"; // Captive portal SSID
-const uint32_t WIFI_DWELL_MS     = 250;             // 250 ms/ch (~3.25s for CH 1-13)
-const uint32_t BLE_SCAN_TIME_SEC = 4;               // 4s BLE scan
-const bool     BLE_ACTIVE_SCAN   = true;            // true = requests SCAN_RESP (Xiaomi/Qingping)
-const uint32_t SCAN_INTERVAL_MS  = 15000;           // Scan cycle every 15s
+#define FIRMWARE_VERSION "0.2.0"
+#define RGB_LED_PIN      8     // ESP32-C6 SuperMini onboard WS2812 RGB LED
+#define BOOT_BTN_PIN     9     // ESP32-C6 SuperMini BOOT button (active LOW)
+#define BOOT_HOLD_MS     3000  // Hold BOOT for 3s to enter Wi-Fi Config Portal
+
+const char* MDNS_HOST          = "c6-scanner";        // http://c6-scanner.local
+const char* AP_SETUP_SSID      = "C6-Spectrum-Setup"; // Captive portal SSID
+const char* STUDIO_URL         = "https://kreier.github.io/esp32-c6/";
+const char* OTA_GITHUB_URL     = "https://github.com/kreier/esp32-c6/releases/latest/download/SpectraC6.ino.bin";
+const char* OTA_PAGES_URL      = "https://kreier.github.io/esp32-c6/firmware/SpectraC6.ino.bin";
+
+const uint32_t WIFI_DWELL_MS     = 220;   // ~2.9s for Wi-Fi CH 1-13
+const uint32_t BLE_SCAN_TIME_SEC = 4;     // 4s BLE scan
+const uint32_t Z154_DWELL_MS     = 90;    // ~1.44s for 802.15.4 CH 11-26
+const bool     BLE_ACTIVE_SCAN   = true;  // Requests SCAN_RESP (Xiaomi/Qingping)
+const uint32_t SCAN_INTERVAL_MS  = 15000; // Scan cycle interval
 // =========================================================
 
 WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
-BLEScan* pBLEScan = nullptr;
 
 bool isPortalMode = false;
 String savedSsid = "";
 String savedPass = "";
 
-String latestJsonPayload = "{\"status\":\"initializing\",\"wifi\":[],\"ble\":[],\"channels\":[0,0,0,0,0,0,0,0,0,0,0,0,0]}";
+String latestJsonPayload = "{\"app\":\"SpectraC6\",\"version\":\"" FIRMWARE_VERSION "\",\"status\":\"initializing\",\"wifi\":[],\"ble\":[],\"ieee154\":[],\"channels\":[0,0,0,0,0,0,0,0,0,0,0,0,0],\"channels_154\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}";
 unsigned long lastScanTime = 0;
 bool scanInProgress = false;
+bool otaInProgress = false;
 
+// BOOT button state
+unsigned long bootPressStart = 0;
+bool bootHandled = false;
+unsigned long lastPortalBlink = 0;
+bool portalLedPhase = false;
+
+// ===================== RGB LED INDICATOR =====================
+void setLedColor(uint8_t r, uint8_t g, uint8_t b) {
+  rgbLedWrite(RGB_LED_PIN, r, g, b);
+}
+
+void setStatusLed(LedState state) {
+  switch (state) {
+    case LED_BOOT:      setLedColor(24, 24, 24); break; // Soft White
+    case LED_IDLE_LAN:  setLedColor(0, 22, 6);   break; // Soft Green
+    case LED_PORTAL:    setLedColor(40, 18, 0);  break; // Amber
+    case LED_WIFI_SCAN: setLedColor(0, 30, 36);  break; // Cyan
+    case LED_BLE_SCAN:  setLedColor(0, 0, 52);   break; // Blue
+    case LED_154_SCAN:  setLedColor(36, 0, 44);  break; // Magenta / Purple
+    case LED_OTA:       setLedColor(44, 38, 12); break; // Bright Warm White
+    case LED_ERROR:     setLedColor(52, 0, 0);   break; // Red
+  }
+}
+
+void restoreIdleLed() {
+  setStatusLed(isPortalMode ? LED_PORTAL : LED_IDLE_LAN);
+}
+
+// ===================== IEEE 802.15.4 CAPTURE RING BUFFER =====================
+static volatile I154RawFrame i154Queue[I154_QUEUE_SIZE];
+static volatile uint8_t i154Head = 0;
+static volatile uint8_t i154Tail = 0;
+
+void IRAM_ATTR onI154ReceiveDone(uint8_t* frame, esp_ieee802154_frame_info_t* frame_info) {
+  if (frame && frame_info && frame[0] >= 3) {
+    uint8_t nextHead = (i154Head + 1) % I154_QUEUE_SIZE;
+    if (nextHead != i154Tail) {
+      uint8_t copyLen = frame[0];
+      if (copyLen > I154_MAX_BYTES) copyLen = I154_MAX_BYTES;
+      I154RawFrame& slot = const_cast<I154RawFrame&>(i154Queue[i154Head]);
+      slot.ch   = frame_info->channel;
+      slot.rssi = frame_info->rssi;
+      slot.lqi  = frame_info->lqi;
+      slot.len  = copyLen;
+      for (uint8_t i = 0; i < copyLen; i++) {
+        slot.data[i] = frame[1 + i];
+      }
+      i154Head = nextHead;
+    }
+  }
+  if (frame) {
+    esp_ieee802154_receive_handle_done(frame);
+  }
+}
+
+static I154NodeSummary i154Nodes[MAX_I154_NODES];
+static int i154NodeCount = 0;
+
+String fmtHex16(uint16_t v) {
+  char buf[8];
+  snprintf(buf, sizeof(buf), "0x%04X", v);
+  return String(buf);
+}
+
+String fmtExtAddr(const uint8_t* p) {
+  char buf[20];
+  snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+           p[7], p[6], p[5], p[4], p[3], p[2]);
+  return String(buf);
+}
+
+void decodeAndRecord154Frame(const I154RawFrame& f, int chActivity[16]) {
+  if (f.ch >= 11 && f.ch <= 26) {
+    chActivity[f.ch - 11]++;
+  }
+  if (f.len < 3) return;
+
+  uint16_t fcf = f.data[0] | (f.data[1] << 8);
+  uint8_t frameType = fcf & 0x07;
+  bool secEnabled   = (fcf & 0x0008) != 0;
+  bool panComp      = (fcf & 0x0040) != 0;
+  bool seqSuppress  = (fcf & 0x0100) != 0;
+  uint8_t dstMode   = (fcf >> 10) & 0x03;
+  uint8_t frameVer  = (fcf >> 12) & 0x03;
+  uint8_t srcMode   = (fcf >> 14) & 0x03;
+
+  // Skip raw ACK frames from the node table (they lack source addressing)
+  if (frameType == 2) return;
+
+  size_t idx = seqSuppress ? 2 : 3;
+  uint16_t panId = 0xFFFF;
+  bool hasPan = false;
+  String dstStr = "-";
+  String srcStr = "anon";
+
+  if (dstMode == 2) {
+    if (idx + 4 > f.len) return;
+    panId = f.data[idx] | (f.data[idx + 1] << 8);
+    hasPan = true;
+    idx += 2;
+    uint16_t d = f.data[idx] | (f.data[idx + 1] << 8);
+    dstStr = fmtHex16(d);
+    idx += 2;
+  } else if (dstMode == 3) {
+    if (idx + 10 > f.len) return;
+    panId = f.data[idx] | (f.data[idx + 1] << 8);
+    hasPan = true;
+    idx += 2;
+    dstStr = fmtExtAddr(&f.data[idx]);
+    idx += 8;
+  }
+
+  if (srcMode != 0) {
+    if (!panComp || dstMode == 0) {
+      if (idx + 2 > f.len) return;
+      uint16_t sPan = f.data[idx] | (f.data[idx + 1] << 8);
+      if (!hasPan) { panId = sPan; hasPan = true; }
+      idx += 2;
+    }
+    if (srcMode == 2) {
+      if (idx + 2 > f.len) return;
+      uint16_t s = f.data[idx] | (f.data[idx + 1] << 8);
+      srcStr = fmtHex16(s);
+      idx += 2;
+    } else if (srcMode == 3) {
+      if (idx + 8 > f.len) return;
+      srcStr = fmtExtAddr(&f.data[idx]);
+      idx += 8;
+    }
+  }
+
+  // Classify Zigbee vs Thread / Matter
+  String proto = "Zigbee";
+  String typeLabel = "Frame";
+
+  if (frameVer >= 2) {
+    // IEEE 802.15.4-2015 is used by Thread 1.x and Matter-over-Thread
+    proto = "Thread / Matter";
+    if (frameType == 0)      typeLabel = "Enhanced Beacon";
+    else if (frameType == 1) typeLabel = secEnabled ? "Thread/Matter Data" : "MLE / Mesh";
+    else if (frameType == 3) typeLabel = "2015 MAC Cmd";
+    else                     typeLabel = "2015 Frame";
+  } else {
+    if (frameType == 0) {
+      // Check Zigbee Beacon Protocol ID (0x00) vs Thread Beacon (0x03)
+      if (idx + 3 < f.len && f.data[idx + 2] == 0x03) {
+        proto = "Thread / Matter";
+        typeLabel = "Thread Beacon";
+      } else {
+        proto = "Zigbee";
+        typeLabel = (srcStr == "0x0000") ? "Coordinator Beacon" : "Router Beacon";
+      }
+    } else if (frameType == 1) {
+      // Unencrypted 6LoWPAN dispatch check (0x60..0x7F or 0x41)
+      if (!secEnabled && idx < f.len && ((f.data[idx] & 0xE0) == 0x60 || f.data[idx] == 0x41)) {
+        proto = "Thread / Matter";
+        typeLabel = "6LoWPAN / MLE";
+      } else {
+        proto = "Zigbee";
+        typeLabel = secEnabled ? "NWK Encrypted Data" : "Data";
+      }
+    } else if (frameType == 3) {
+      proto = "Zigbee";
+      typeLabel = "MAC Command";
+    }
+  }
+
+  String panStr = hasPan ? fmtHex16(panId) : "0x----";
+
+  // Deduplicate node in this scan cycle
+  for (int i = 0; i < i154NodeCount; i++) {
+    if (i154Nodes[i].ch == f.ch &&
+        i154Nodes[i].proto == proto &&
+        i154Nodes[i].pan == panStr &&
+        i154Nodes[i].src == srcStr) {
+      i154Nodes[i].pkts++;
+      i154Nodes[i].rssi = f.rssi;
+      i154Nodes[i].lqi = f.lqi;
+      i154Nodes[i].typeLabel = typeLabel;
+      return;
+    }
+  }
+
+  if (i154NodeCount < MAX_I154_NODES) {
+    i154Nodes[i154NodeCount++] = {
+      f.ch, f.rssi, f.lqi, 1, proto, typeLabel, panStr, srcStr, dstStr
+    };
+  }
+}
+
+void drainI154Queue(int chActivity[16]) {
+  while (i154Tail != i154Head) {
+    I154RawFrame copy;
+    const volatile I154RawFrame& slot = i154Queue[i154Tail];
+    copy.ch = slot.ch;
+    copy.rssi = slot.rssi;
+    copy.lqi = slot.lqi;
+    copy.len = slot.len;
+    for (uint8_t i = 0; i < copy.len; i++) copy.data[i] = slot.data[i];
+    i154Tail = (i154Tail + 1) % I154_QUEUE_SIZE;
+    decodeAndRecord154Frame(copy, chActivity);
+  }
+}
+
+// ===================== JSON & SENSOR PARSERS =====================
 String jsonEscape(const String& s) {
   String out;
   out.reserve(s.length() + 8);
@@ -66,7 +289,8 @@ const char* getVendorName(uint16_t companyId) {
   }
 }
 
-String parseEnvironmentalServiceData(const String& svcDataUuid, const uint8_t* buf, size_t len) {
+SensorReading parseEnvironmentalServiceData(const String& svcDataUuid, const uint8_t* buf, size_t len) {
+  SensorReading out;
   String uuidLower = svcDataUuid;
   uuidLower.toLowerCase();
 
@@ -81,13 +305,13 @@ String parseEnvironmentalServiceData(const String& svcDataUuid, const uint8_t* b
 
     char header[32];
     snprintf(header, sizeof(header), "MiBeacon 0x%04X", productId);
-    if (isEncrypted) return String(header) + " (Encrypted)";
-    if (!hasObject)  return String(header) + " (No Obj)";
+    if (isEncrypted) { out.text = String(header) + " (Encrypted)"; return out; }
+    if (!hasObject)  { out.text = String(header) + " (No Obj)";    return out; }
 
     size_t idx = 5;
     if (hasMac) idx += 6;
     if (hasCapability) {
-      if (idx >= len) return String(header);
+      if (idx >= len) { out.text = String(header); return out; }
       uint8_t cap = buf[idx++];
       if ((cap & 0x20) != 0) idx += 2;
     }
@@ -101,20 +325,26 @@ String parseEnvironmentalServiceData(const String& svcDataUuid, const uint8_t* b
 
       if (objId == 0x1004 && objLen >= 2) {
         int16_t rawT = (int16_t)(buf[idx] | (buf[idx + 1] << 8));
-        readings += String(rawT / 10.0f, 1) + "°C ";
+        out.hasTemp = true; out.tempC = rawT / 10.0f;
+        readings += String(out.tempC, 1) + "°C ";
       } else if (objId == 0x1006 && objLen >= 2) {
         uint16_t rawH = buf[idx] | (buf[idx + 1] << 8);
-        readings += String(rawH / 10.0f, 1) + "% ";
+        out.hasHum = true; out.humidity = rawH / 10.0f;
+        readings += String(out.humidity, 1) + "% ";
       } else if (objId == 0x100A && objLen >= 1) {
-        readings += "Batt:" + String(buf[idx]) + "% ";
+        out.hasBatt = true; out.battery = buf[idx];
+        readings += "Batt:" + String(out.battery) + "% ";
       } else if (objId == 0x100D && objLen >= 4) {
         int16_t rawT  = (int16_t)(buf[idx] | (buf[idx + 1] << 8));
         uint16_t rawH = buf[idx + 2] | (buf[idx + 3] << 8);
-        readings += String(rawT / 10.0f, 1) + "°C " + String(rawH / 10.0f, 1) + "% ";
+        out.hasTemp = true; out.tempC = rawT / 10.0f;
+        out.hasHum  = true; out.humidity = rawH / 10.0f;
+        readings += String(out.tempC, 1) + "°C " + String(out.humidity, 1) + "% ";
       }
       idx += objLen;
     }
-    return readings.length() > 0 ? readings : String(header);
+    out.text = readings.length() > 0 ? readings : String(header);
+    return out;
   }
 
   // 2. Qingping (0xFDCD)
@@ -130,13 +360,17 @@ String parseEnvironmentalServiceData(const String& svcDataUuid, const uint8_t* b
       if (dataId == 0x01 && dataLen >= 4) {
         int16_t rawT  = (int16_t)(buf[idx] | (buf[idx + 1] << 8));
         uint16_t rawH = buf[idx + 2] | (buf[idx + 3] << 8);
-        readings += String(rawT / 10.0f, 1) + "°C " + String(rawH / 10.0f, 1) + "% ";
+        out.hasTemp = true; out.tempC = rawT / 10.0f;
+        out.hasHum  = true; out.humidity = rawH / 10.0f;
+        readings += String(out.tempC, 1) + "°C " + String(out.humidity, 1) + "% ";
       } else if (dataId == 0x02 && dataLen >= 1) {
-        readings += "Batt:" + String(buf[idx]) + "% ";
+        out.hasBatt = true; out.battery = buf[idx];
+        readings += "Batt:" + String(out.battery) + "% ";
       }
       idx += dataLen;
     }
-    return readings;
+    out.text = readings;
+    return out;
   }
 
   // 3. PVVX / ATC (0x181A)
@@ -144,13 +378,21 @@ String parseEnvironmentalServiceData(const String& svcDataUuid, const uint8_t* b
     if (len == 15) {
       int16_t rawT  = (int16_t)(buf[6] | (buf[7] << 8));
       uint16_t rawH = buf[8] | (buf[9] << 8);
-      return String(rawT / 100.0f, 2) + "°C " + String(rawH / 100.0f, 2) + "% Batt:" + String(buf[12]) + "%";
+      out.hasTemp = true; out.tempC = rawT / 100.0f;
+      out.hasHum  = true; out.humidity = rawH / 100.0f;
+      out.hasBatt = true; out.battery = buf[12];
+      out.text = String(out.tempC, 2) + "°C " + String(out.humidity, 2) + "% Batt:" + String(out.battery) + "%";
+      return out;
     } else if (len == 13) {
       int16_t rawT = (int16_t)((buf[6] << 8) | buf[7]);
-      return String(rawT / 10.0f, 1) + "°C " + String(buf[8]) + "% Batt:" + String(buf[9]) + "%";
+      out.hasTemp = true; out.tempC = rawT / 10.0f;
+      out.hasHum  = true; out.humidity = buf[8];
+      out.hasBatt = true; out.battery = buf[9];
+      out.text = String(out.tempC, 1) + "°C " + String(buf[8]) + "% Batt:" + String(out.battery) + "%";
+      return out;
     }
   }
-  return "";
+  return out;
 }
 
 String decodePayloadHint(uint16_t companyId, const uint8_t* data, size_t len, const String& svcUuid, const String& mac, bool& isBle5) {
@@ -183,6 +425,7 @@ String decodePayloadHint(uint16_t companyId, const uint8_t* data, size_t len, co
     return "Env Sensor";
   }
   if (svcUuid.indexOf("fef3") >= 0) { isBle5 = true;  return "Fast Pair"; }
+  if (svcUuid.indexOf("fff6") >= 0) { isBle5 = true;  return "Matter BLE"; }
   if (svcUuid.indexOf("ffe0") >= 0) { isBle5 = false; return "BLE UART (0xFFE0)"; }
   return "-";
 }
@@ -196,12 +439,15 @@ const char* getWifiGeneration(const wifi_ap_record_t* ap) {
   return "Unknown";
 }
 
+// ===================== FULL TRI-RADIO SCAN CYCLE =====================
 void runFullScanCycle() {
+  if (otaInProgress) return;
   scanInProgress = true;
   int channelCounts[14] = {0};
   int wifi6Count = 0, wifi4Count = 0, wifiLegacyCount = 0;
 
-  // 1. Wi-Fi Scan
+  // 1. Wi-Fi Scan (Cyan LED)
+  setStatusLed(LED_WIFI_SCAN);
   int n = WiFi.scanNetworks(false, true, false, WIFI_DWELL_MS);
   String wifiJson = "[";
   for (int i = 0; i < n; i++) {
@@ -229,51 +475,56 @@ void runFullScanCycle() {
 
   server.handleClient();
   if (isPortalMode) dnsServer.processNextRequest();
-  delay(200);
+  delay(80);
 
-  // 2. BLE Scan
+  // 2. BLE Scan (Blue LED)
+  setStatusLed(LED_BLE_SCAN);
   int ble4Count = 0, ble5Count = 0;
-  pBLEScan->clearResults();
-  BLEScanResults* results = pBLEScan->start(BLE_SCAN_TIME_SEC, false);
-  int totalBle = results->getCount();
+  BLEScan bleScan = BLE.getScan();
+  bleScan.clearResults();
+  BLEScan::Results results = bleScan.startBlocking(BLE_SCAN_TIME_SEC * 1000);
+  int totalBle = results.size();
 
   String bleJson = "[";
-  for (int i = 0; i < totalBle; i++) {
-    BLEAdvertisedDevice device = results->getDevice(i);
-    String mac = device.getAddress().toString().c_str();
+  int bleIdx = 0;
+  for (const BLEAdvertisedDevice& device : results) {
+    String mac = device.getAddress().toString();
     mac.toLowerCase();
     size_t payloadLen = device.getPayloadLength();
 
-    String svcUuid = device.haveServiceUUID() ? String(device.getServiceUUID().toString().c_str()) : "";
+    String svcUuid = device.haveServiceUUID() ? device.getServiceUUID().toString() : "";
     svcUuid.toLowerCase();
-    String svcDataUuid = device.haveServiceData() ? String(device.getServiceDataUUID().toString().c_str()) : "";
+    String svcDataUuid = device.haveServiceData() ? device.getServiceDataUUID(0).toString() : "";
     svcDataUuid.toLowerCase();
     String combinedUuid = svcUuid + " " + svcDataUuid;
 
     uint16_t companyId = 0xFFFF;
     String vendor = "Unknown";
-    String sensorReadings = "";
-    bool isBle5 = (payloadLen > 31);
+    SensorReading sensor;
+    bool isBle5 = (!device.isLegacyAdvertisement() || payloadLen > 31);
 
-    if (device.haveManufacturerData()) {
-      String mfg = device.getManufacturerData();
-      size_t mLen = mfg.length();
-      if (mLen >= 2) {
-        companyId = (uint8_t)mfg[0] | ((uint8_t)mfg[1] << 8);
-        vendor = getVendorName(companyId);
-      }
+    size_t mfgLen = 0;
+    const uint8_t* mfgData = device.haveManufacturerData() ? device.getManufacturerData(&mfgLen) : nullptr;
+    if (mfgData && mfgLen >= 2) {
+      companyId = mfgData[0] | (mfgData[1] << 8);
+      vendor = getVendorName(companyId);
     }
 
-    String hint = decodePayloadHint(
-      companyId,
-      device.haveManufacturerData() ? (const uint8_t*)device.getManufacturerData().c_str() : nullptr,
-      device.haveManufacturerData() ? device.getManufacturerData().length() : 0,
-      combinedUuid, mac, isBle5
-    );
+    String hint = decodePayloadHint(companyId, mfgData, mfgLen, combinedUuid, mac, isBle5);
 
     if (device.haveServiceData()) {
-      String sData = device.getServiceData();
-      sensorReadings = parseEnvironmentalServiceData(svcDataUuid, (const uint8_t*)sData.c_str(), sData.length());
+      for (size_t sIdx = 0; sIdx < device.getServiceDataCount(); sIdx++) {
+        size_t sLen = 0;
+        const uint8_t* sPtr = device.getServiceData(sIdx, &sLen);
+        if (sPtr && sLen > 0) {
+          String sUuid = device.getServiceDataUUID(sIdx).toString();
+          SensorReading candidate = parseEnvironmentalServiceData(sUuid, sPtr, sLen);
+          if (candidate.text.length() > 0) {
+            sensor = candidate;
+            break;
+          }
+        }
+      }
     }
 
     if (companyId == 0x038F || combinedUuid.indexOf("fe95") >= 0 || combinedUuid.indexOf("fdcd") >= 0 || combinedUuid.indexOf("181a") >= 0 || mac.startsWith("58:2d:34")) {
@@ -285,18 +536,78 @@ void runFullScanCycle() {
     if (isBle5) ble5Count++;
     else ble4Count++;
 
-    String name = device.haveName() ? String(device.getName().c_str()) : "";
+    String name = device.haveName() ? device.getName() : "";
 
-    if (i > 0) bleJson += ",";
+    if (bleIdx++ > 0) bleJson += ",";
     bleJson += "{\"mac\":\"" + mac + "\"" +
                ",\"rssi\":" + String(device.getRSSI()) +
                ",\"ver\":\"" + String(isBle5 ? "BLE 5.x" : "BLE 4.x") + "\"" +
                ",\"vendor\":\"" + jsonEscape(vendor) + "\"" +
                ",\"type\":\"" + jsonEscape(hint) + "\"" +
                ",\"name\":\"" + jsonEscape(name) + "\"" +
-               ",\"sensor\":\"" + jsonEscape(sensorReadings) + "\"}";
+               ",\"sensor\":\"" + jsonEscape(sensor.text) + "\"";
+    if (sensor.hasTemp) bleJson += ",\"temp_c\":" + String(sensor.tempC, 2);
+    if (sensor.hasHum)  bleJson += ",\"humidity\":" + String(sensor.humidity, 1);
+    if (sensor.hasBatt) bleJson += ",\"battery\":" + String(sensor.battery);
+    bleJson += "}";
   }
   bleJson += "]";
+
+  server.handleClient();
+  if (isPortalMode) dnsServer.processNextRequest();
+
+  // 3. IEEE 802.15.4 Scan: Zigbee & Thread/Matter CH 11-26 (Magenta LED)
+  setStatusLed(LED_154_SCAN);
+  int ch154Activity[16] = {0};
+  i154NodeCount = 0;
+  i154Head = 0;
+  i154Tail = 0;
+
+  esp_ieee802154_event_cb_list_t cbList = {};
+  cbList.rx_done_cb = onI154ReceiveDone;
+  esp_ieee802154_event_callback_list_register(cbList);
+
+  if (esp_ieee802154_enable() == ESP_OK) {
+    esp_ieee802154_set_promiscuous(true);
+    esp_ieee802154_set_rx_when_idle(true);
+
+    for (uint8_t ch = 11; ch <= 26; ch++) {
+      esp_ieee802154_set_channel(ch);
+      esp_ieee802154_receive();
+      unsigned long startCh = millis();
+      while (millis() - startCh < Z154_DWELL_MS) {
+        drainI154Queue(ch154Activity);
+        if (esp_ieee802154_get_state() == ESP_IEEE802154_RADIO_IDLE) {
+          esp_ieee802154_receive();
+        }
+        delay(4);
+      }
+      drainI154Queue(ch154Activity);
+    }
+
+    esp_ieee802154_sleep();
+    esp_ieee802154_disable();
+  }
+  esp_ieee802154_event_callback_list_unregister();
+
+  int zigbeeCount = 0, threadCount = 0;
+  String z154Json = "[";
+  for (int i = 0; i < i154NodeCount; i++) {
+    const auto& nd = i154Nodes[i];
+    if (nd.proto == "Zigbee") zigbeeCount++;
+    else threadCount++;
+    if (i > 0) z154Json += ",";
+    z154Json += "{\"ch\":" + String(nd.ch) +
+                ",\"rssi\":" + String(nd.rssi) +
+                ",\"lqi\":" + String(nd.lqi) +
+                ",\"proto\":\"" + jsonEscape(nd.proto) + "\"" +
+                ",\"type\":\"" + jsonEscape(nd.typeLabel) + "\"" +
+                ",\"pan\":\"" + jsonEscape(nd.pan) + "\"" +
+                ",\"src\":\"" + jsonEscape(nd.src) + "\"" +
+                ",\"dst\":\"" + jsonEscape(nd.dst) + "\"" +
+                ",\"pkts\":" + String(nd.pkts) + "}";
+  }
+  z154Json += "]";
 
   String chJson = "[";
   for (int ch = 1; ch <= 13; ch++) {
@@ -305,10 +616,24 @@ void runFullScanCycle() {
   }
   chJson += "]";
 
-  String modeStr = isPortalMode ? ("Field AP (" + String(AP_SETUP_SSID) + ")") : ("LAN (" + WiFi.SSID() + ")");
+  String ch154Json = "[";
+  for (int i = 0; i < 16; i++) {
+    if (i > 0) ch154Json += ",";
+    ch154Json += String(ch154Activity[i]);
+  }
+  ch154Json += "]";
 
-  latestJsonPayload = "{\"uptime_s\":" + String(millis() / 1000) +
+  String modeStr = isPortalMode ? ("Field AP (" + String(AP_SETUP_SSID) + ")") : ("LAN (" + WiFi.SSID() + ")");
+  String ipStr = isPortalMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+
+  latestJsonPayload = "{\"app\":\"SpectraC6\""
+                      ",\"version\":\"" FIRMWARE_VERSION "\""
+                      ",\"board\":\"esp32-c6-supermini\""
+                      ",\"uptime_s\":" + String(millis() / 1000) +
                       ",\"mode\":\"" + jsonEscape(modeStr) + "\"" +
+                      ",\"ip\":\"" + ipStr + "\"" +
+                      ",\"mdns\":\"" + String(MDNS_HOST) + ".local\"" +
+                      ",\"free_heap\":" + String(ESP.getFreeHeap()) +
                       ",\"wifi_total\":" + String(n) +
                       ",\"wifi6\":" + String(wifi6Count) +
                       ",\"wifi4\":" + String(wifi4Count) +
@@ -316,67 +641,82 @@ void runFullScanCycle() {
                       ",\"ble_total\":" + String(totalBle) +
                       ",\"ble5\":" + String(ble5Count) +
                       ",\"ble4\":" + String(ble4Count) +
+                      ",\"z154_total\":" + String(i154NodeCount) +
+                      ",\"zigbee_total\":" + String(zigbeeCount) +
+                      ",\"thread_total\":" + String(threadCount) +
                       ",\"channels\":" + chJson +
+                      ",\"channels_154\":" + ch154Json +
                       ",\"wifi\":" + wifiJson +
-                      ",\"ble\":" + bleJson + "}";
+                      ",\"ble\":" + bleJson +
+                      ",\"ieee154\":" + z154Json + "}";
 
+  Serial.println("#SPECTRA:" + latestJsonPayload);
+
+  restoreIdleLed();
   lastScanTime = millis();
   scanInProgress = false;
 }
 
-// ===================== WEB UI: MAIN DASHBOARD =====================
+// ===================== EMBEDDED WEB UI =====================
 const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>SpectraC6 - 2.4GHz Wi-Fi & BLE Monitor</title>
+<title>SpectraC6 - Multi-Protocol Monitor</title>
 <style>
   :root {
-    --bg: #0f172a; --card: #1e293b; --border: #334155;
-    --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8;
-    --w6: #22c55e; --w4: #eab308; --w3: #ef4444;
-    --b5: #818cf8; --b4: #f472b6;
+    --bg:#0f172a; --card:#1e293b; --border:#334155;
+    --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8;
+    --w6:#22c55e; --w4:#eab308; --w3:#ef4444;
+    --b5:#818cf8; --b4:#f472b6; --zb:#f59e0b; --th:#c084fc;
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 16px; max-width: 1200px; margin: 0 auto; }
-  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
-  h1 { font-size: 1.25rem; font-weight: 600; }
-  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.85rem; color: var(--muted); }
-  .btn { background: var(--accent); color: #0f172a; border: none; padding: 6px 12px; border-radius: 6px; font-weight: 600; cursor: pointer; text-decoration: none; font-size: 0.82rem; }
-  .btn-sec { background: #334155; color: var(--text); }
-  .btn:disabled { opacity: 0.5; cursor: wait; }
-  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
-  .stat-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
-  .stat-label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
-  .stat-val { font-size: 1.5rem; font-weight: 700; margin-top: 4px; }
-  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 16px; overflow-x: auto; }
-  .panel h2 { font-size: 1rem; margin-bottom: 12px; color: var(--accent); }
-  .chart { display: flex; align-items: flex-end; gap: 8px; height: 140px; padding-top: 20px; border-bottom: 1px solid var(--border); }
-  .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; height: 100%; justify-content: flex-end; }
-  .bar { width: 100%; max-width: 42px; background: var(--accent); border-radius: 4px 4px 0 0; transition: height 0.3s; min-height: 2px; }
-  .bar.crowded { background: var(--w3); }
-  .bar.moderate { background: var(--w4); }
-  .bar.clear { background: var(--w6); }
-  .bar-num { font-size: 0.75rem; margin-bottom: 4px; font-weight: 600; }
-  .bar-lbl { font-size: 0.72rem; color: var(--muted); margin-top: 6px; }
-  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
-  th { color: var(--muted); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; }
-  .badge { padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600; color: #0f172a; }
-  .bg-w6 { background: var(--w6); } .bg-w4 { background: var(--w4); } .bg-w3 { background: var(--w3); color: #fff; }
-  .bg-b5 { background: var(--b5); } .bg-b4 { background: var(--b4); }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; }
-  .sensor { color: #34d399; font-weight: 600; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding:16px; max-width:1240px; margin:0 auto; }
+  header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:16px; }
+  h1 { font-size:1.2rem; font-weight:700; }
+  .controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; font-size:0.84rem; color:var(--muted); }
+  .btn { background:var(--accent); color:#0f172a; border:none; padding:6px 12px; border-radius:6px; font-weight:600; cursor:pointer; text-decoration:none; font-size:0.8rem; display:inline-block; }
+  .btn-sec { background:#334155; color:var(--text); }
+  .btn-ota { background:#f59e0b; color:#0f172a; }
+  .btn-gh  { background:#a855f7; color:#fff; }
+  .btn:disabled { opacity:0.5; cursor:wait; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:16px; }
+  .stat-card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; }
+  .stat-label { font-size:0.72rem; color:var(--muted); text-transform:uppercase; letter-spacing:0.05em; }
+  .stat-val { font-size:1.45rem; font-weight:700; margin-top:4px; }
+  .panel { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px; margin-bottom:16px; overflow-x:auto; }
+  .panel h2 { font-size:0.98rem; margin-bottom:12px; color:var(--accent); }
+  .chart { display:flex; align-items:flex-end; gap:6px; height:130px; padding-top:18px; border-bottom:1px solid var(--border); }
+  .bar-col { flex:1; display:flex; flex-direction:column; align-items:center; height:100%; justify-content:flex-end; }
+  .bar { width:100%; max-width:36px; background:var(--accent); border-radius:4px 4px 0 0; min-height:2px; }
+  .bar.crowded { background:var(--w3); } .bar.moderate { background:var(--w4); } .bar.clear { background:var(--w6); }
+  .bar.z154 { background:var(--th); }
+  .bar-num { font-size:0.72rem; margin-bottom:3px; font-weight:600; }
+  .bar-lbl { font-size:0.68rem; color:var(--muted); margin-top:5px; }
+  table { width:100%; border-collapse:collapse; font-size:0.84rem; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); white-space:nowrap; }
+  th { color:var(--muted); font-weight:600; font-size:0.72rem; text-transform:uppercase; }
+  .badge { padding:2px 8px; border-radius:999px; font-size:0.72rem; font-weight:700; color:#0f172a; }
+  .bg-w6 { background:var(--w6); } .bg-w4 { background:var(--w4); } .bg-w3 { background:var(--w3); color:#fff; }
+  .bg-b5 { background:var(--b5); } .bg-b4 { background:var(--b4); }
+  .bg-zb { background:var(--zb); } .bg-th { background:var(--th); }
+  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:0.8rem; }
+  .sensor { color:#34d399; font-weight:600; }
+  .row-tools { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  input[type="file"] { font-size:0.8rem; color:var(--muted); }
 </style>
 </head>
 <body>
   <header>
-    <h1>SpectraC6 &bull; 2.4 GHz Monitor</h1>
+    <h1>SpectraC6 &bull; 2.4 GHz Monitor <span id="verTag" class="mono" style="color:var(--muted);">v0.2.0</span></h1>
     <div class="controls">
       <span id="status">Loading...</span>
       <button class="btn" id="btnScan" onclick="triggerScan()">Scan Now</button>
+      <a class="btn btn-sec" href="/api/export" download="spectrac6-export.json">Export JSON</a>
+      <a class="btn btn-gh" href="https://kreier.github.io/esp32-c6/" target="_blank" rel="noopener">Rich Studio (SQLite &amp; USB Flash)</a>
+      <button class="btn btn-ota" id="btnOta" onclick="triggerGithubOta()">Update Firmware</button>
       <a class="btn btn-sec" href="/wifi">Wi-Fi Setup</a>
     </div>
   </header>
@@ -386,11 +726,25 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     <div class="stat-card"><div class="stat-label">Wi-Fi 6 / Wi-Fi 4</div><div class="stat-val" id="sWifiGen">-</div></div>
     <div class="stat-card"><div class="stat-label">BLE Devices</div><div class="stat-val" id="sBle">-</div></div>
     <div class="stat-card"><div class="stat-label">BLE 5.x / 4.x</div><div class="stat-val" id="sBleVer">-</div></div>
+    <div class="stat-card"><div class="stat-label">Zigbee / Thread</div><div class="stat-val" id="s154">-</div></div>
   </div>
 
   <div class="panel">
-    <h2>2.4 GHz Channel Congestion (APs per Channel)</h2>
+    <h2>2.4 GHz Wi-Fi Channel Congestion (CH 1-13)</h2>
     <div class="chart" id="chChart"></div>
+  </div>
+
+  <div class="panel">
+    <h2>IEEE 802.15.4 Activity (CH 11-26 &bull; Zigbee &amp; Thread/Matter)</h2>
+    <div class="chart" id="zChart"></div>
+  </div>
+
+  <div class="panel">
+    <h2>Zigbee &amp; Thread / Matter (IEEE 802.15.4)</h2>
+    <table>
+      <thead><tr><th>CH</th><th>Protocol</th><th>Frame Type</th><th>PAN ID</th><th>Source</th><th>Dest</th><th>RSSI</th><th>LQI</th><th>Pkts</th></tr></thead>
+      <tbody id="zBody"></tbody>
+    </table>
   </div>
 
   <div class="panel">
@@ -409,70 +763,94 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     </table>
   </div>
 
+  <div class="panel">
+    <h2>Firmware OTA &amp; USB Provisioning</h2>
+    <div class="row-tools">
+      <button class="btn btn-ota" onclick="triggerGithubOta()">Download &amp; Flash Latest GitHub Release</button>
+      <form onsubmit="uploadLocalBin(event)" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <input type="file" id="binFile" accept=".bin" required>
+        <button class="btn btn-sec" type="submit">Upload .bin OTA</button>
+      </form>
+      <a class="btn btn-gh" href="https://kreier.github.io/esp32-c6/#flash" target="_blank" rel="noopener">USB Web Flasher (min_spiffs 1.9MB)</a>
+    </div>
+    <p id="otaMsg" class="mono" style="margin-top:10px;color:var(--muted);">Hold BOOT (GPIO9) for 3s anytime to open Wi-Fi Setup AP.</p>
+  </div>
+
 <script>
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function badgeClass(val) {
   if (val === 'Wi-Fi 6') return 'bg-w6';
   if (val === 'Wi-Fi 4') return 'bg-w4';
   if (val === 'BLE 5.x') return 'bg-b5';
   if (val === 'BLE 4.x') return 'bg-b4';
+  if (val === 'Zigbee')  return 'bg-zb';
+  if (String(val).includes('Thread')) return 'bg-th';
   return 'bg-w3';
 }
 
 function render(data) {
+  if (data.version) document.getElementById('verTag').textContent = 'v' + data.version;
   document.getElementById('sWifi').textContent = data.wifi_total ?? 0;
   document.getElementById('sWifiGen').textContent = `${data.wifi6 ?? 0} / ${data.wifi4 ?? 0}`;
   document.getElementById('sBle').textContent = data.ble_total ?? 0;
   document.getElementById('sBleVer').textContent = `${data.ble5 ?? 0} / ${data.ble4 ?? 0}`;
+  document.getElementById('s154').textContent = `${data.zigbee_total ?? 0} / ${data.thread_total ?? 0}`;
   document.getElementById('status').textContent = `${data.mode || ''} | Up ${data.uptime_s ?? 0}s`;
 
   const chart = document.getElementById('chChart');
-  chart.innerHTML = '';
   const maxVal = Math.max(1, ...(data.channels || [1]));
-  (data.channels || []).forEach((cnt, idx) => {
+  chart.innerHTML = (data.channels || []).map((cnt, idx) => {
     const pct = Math.round((cnt / maxVal) * 100);
     const cls = cnt >= 5 ? 'crowded' : (cnt >= 2 ? 'moderate' : 'clear');
-    chart.innerHTML += `
-      <div class="bar-col">
-        <div class="bar-num">${cnt}</div>
-        <div class="bar ${cls}" style="height:${Math.max(4, pct)}%"></div>
-        <div class="bar-lbl">CH${idx + 1}</div>
-      </div>`;
-  });
+    return `<div class="bar-col"><div class="bar-num">${cnt}</div><div class="bar ${cls}" style="height:${Math.max(4, pct)}%"></div><div class="bar-lbl">CH${idx + 1}</div></div>`;
+  }).join('');
 
-  const wBody = document.getElementById('wifiBody');
-  wBody.innerHTML = '';
-  (data.wifi || []).sort((a, b) => b.rssi - a.rssi).forEach(ap => {
-    wBody.innerHTML += `
-      <tr>
-        <td><strong>${ap.ch}</strong></td>
-        <td class="mono">${ap.rssi} dBm</td>
-        <td><span class="badge ${badgeClass(ap.gen)}">${ap.gen}</span></td>
-        <td><strong>${ap.ssid}</strong></td>
-        <td class="mono">${ap.bssid}</td>
-      </tr>`;
-  });
+  const zChart = document.getElementById('zChart');
+  const maxZ = Math.max(1, ...(data.channels_154 || [1]));
+  zChart.innerHTML = (data.channels_154 || []).map((cnt, idx) => {
+    const pct = Math.round((cnt / maxZ) * 100);
+    return `<div class="bar-col"><div class="bar-num">${cnt}</div><div class="bar z154" style="height:${Math.max(4, pct)}%"></div><div class="bar-lbl">${idx + 11}</div></div>`;
+  }).join('');
 
-  const bBody = document.getElementById('bleBody');
-  bBody.innerHTML = '';
-  (data.ble || []).sort((a, b) => b.rssi - a.rssi).forEach(dev => {
-    const info = dev.sensor ? `<span class="sensor">${dev.sensor}</span>` : dev.type;
-    bBody.innerHTML += `
-      <tr>
-        <td class="mono">${dev.rssi} dBm</td>
-        <td><span class="badge ${badgeClass(dev.ver)}">${dev.ver}</span></td>
-        <td><strong>${dev.vendor}</strong></td>
-        <td>${info}</td>
-        <td>${dev.name || '-'}</td>
-        <td class="mono">${dev.mac}</td>
-      </tr>`;
-  });
+  const zBody = document.getElementById('zBody');
+  const nodes = (data.ieee154 || []).sort((a, b) => b.rssi - a.rssi);
+  zBody.innerHTML = nodes.length ? nodes.map(n => `<tr>
+    <td><strong>${n.ch}</strong></td>
+    <td><span class="badge ${badgeClass(n.proto)}">${esc(n.proto)}</span></td>
+    <td>${esc(n.type)}</td>
+    <td class="mono">${esc(n.pan)}</td>
+    <td class="mono">${esc(n.src)}</td>
+    <td class="mono">${esc(n.dst)}</td>
+    <td class="mono">${n.rssi} dBm</td>
+    <td class="mono">${n.lqi}</td>
+    <td>${n.pkts}</td>
+  </tr>`).join('') : '<tr><td colspan="9" style="color:var(--muted);">No 802.15.4 frames captured in this cycle.</td></tr>';
+
+  document.getElementById('wifiBody').innerHTML = (data.wifi || []).sort((a, b) => b.rssi - a.rssi).map(ap => `<tr>
+    <td><strong>${ap.ch}</strong></td>
+    <td class="mono">${ap.rssi} dBm</td>
+    <td><span class="badge ${badgeClass(ap.gen)}">${esc(ap.gen)}</span></td>
+    <td><strong>${esc(ap.ssid)}</strong></td>
+    <td class="mono">${esc(ap.bssid)}</td>
+  </tr>`).join('');
+
+  document.getElementById('bleBody').innerHTML = (data.ble || []).sort((a, b) => b.rssi - a.rssi).map(dev => {
+    const info = dev.sensor ? `<span class="sensor">${esc(dev.sensor)}</span>` : esc(dev.type);
+    return `<tr>
+      <td class="mono">${dev.rssi} dBm</td>
+      <td><span class="badge ${badgeClass(dev.ver)}">${esc(dev.ver)}</span></td>
+      <td><strong>${esc(dev.vendor)}</strong></td>
+      <td>${info}</td>
+      <td>${esc(dev.name || '-')}</td>
+      <td class="mono">${esc(dev.mac)}</td>
+    </tr>`;
+  }).join('');
 }
 
 async function fetchStatus() {
   try {
     const res = await fetch('/api/status');
-    const data = await res.json();
-    render(data);
+    render(await res.json());
   } catch (e) {
     document.getElementById('status').textContent = 'Scanning radio (retrying...)';
   }
@@ -481,13 +859,49 @@ async function fetchStatus() {
 async function triggerScan() {
   const btn = document.getElementById('btnScan');
   btn.disabled = true;
-  document.getElementById('status').textContent = 'Scanning CH 1-13 & BLE...';
+  document.getElementById('status').textContent = 'Scanning Wi-Fi, BLE & 802.15.4...';
   try {
     const res = await fetch('/api/scan');
-    const data = await res.json();
-    render(data);
+    render(await res.json());
   } catch (e) {}
   btn.disabled = false;
+}
+
+async function triggerGithubOta() {
+  if (!confirm('Download and flash the latest SpectraC6 OTA firmware from GitHub?')) return;
+  const msg = document.getElementById('otaMsg');
+  const btn = document.getElementById('btnOta');
+  btn.disabled = true;
+  msg.textContent = 'Downloading OTA binary from GitHub... Keep power connected!';
+  try {
+    const res = await fetch('/api/ota/github', { method: 'POST' });
+    const data = await res.json();
+    msg.textContent = data.message || JSON.stringify(data);
+    if (data.ok) {
+      setTimeout(() => location.reload(), 8000);
+    }
+  } catch (e) {
+    msg.textContent = 'OTA request failed or device is rebooting: ' + e.message;
+  }
+  btn.disabled = false;
+}
+
+async function uploadLocalBin(ev) {
+  ev.preventDefault();
+  const file = document.getElementById('binFile').files[0];
+  if (!file) return;
+  const msg = document.getElementById('otaMsg');
+  msg.textContent = 'Uploading ' + file.name + ' (' + file.size + ' bytes)...';
+  const fd = new FormData();
+  fd.append('firmware', file);
+  try {
+    const res = await fetch('/api/ota/upload', { method: 'POST', body: fd });
+    const txt = await res.text();
+    msg.textContent = txt;
+    if (res.ok) setTimeout(() => location.reload(), 6000);
+  } catch (e) {
+    msg.textContent = 'Upload failed: ' + e.message;
+  }
 }
 
 fetchStatus();
@@ -497,7 +911,6 @@ setInterval(fetchStatus, 5000);
 </html>
 )rawliteral";
 
-// ===================== WEB UI: WI-FI CONFIG PORTAL =====================
 const char WIFI_CONFIG_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="en">
@@ -506,27 +919,27 @@ const char WIFI_CONFIG_HTML[] PROGMEM = R"rawliteral(
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>SpectraC6 - Wi-Fi Configuration</title>
 <style>
-  :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; --danger: #ef4444; }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 20px; max-width: 480px; margin: 0 auto; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 20px; }
-  h1 { font-size: 1.25rem; margin-bottom: 6px; color: var(--accent); }
-  p { font-size: 0.85rem; color: var(--muted); margin-bottom: 16px; }
-  label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 6px; text-transform: uppercase; }
-  input { width: 100%; padding: 10px; border-radius: 6px; border: 1px solid var(--border); background: #0f172a; color: var(--text); font-size: 0.95rem; margin-bottom: 14px; }
-  .btn { width: 100%; padding: 10px; border: none; border-radius: 6px; background: var(--accent); color: #0f172a; font-weight: 700; font-size: 0.95rem; cursor: pointer; margin-bottom: 10px; }
-  .btn-danger { background: var(--danger); color: #fff; }
-  .btn-sec { background: #334155; color: var(--text); display: block; text-align: center; text-decoration: none; }
-  .net-list { margin-bottom: 16px; max-height: 180px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; }
-  .net-item { padding: 8px 12px; border-bottom: 1px solid var(--border); cursor: pointer; display: flex; justify-content: space-between; font-size: 0.85rem; }
-  .net-item:hover { background: #334155; }
-  .net-item:last-child { border-bottom: none; }
+  :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --danger:#ef4444; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding:20px; max-width:480px; margin:0 auto; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:20px; }
+  h1 { font-size:1.25rem; margin-bottom:6px; color:var(--accent); }
+  p { font-size:0.85rem; color:var(--muted); margin-bottom:16px; }
+  label { display:block; font-size:0.8rem; color:var(--muted); margin-bottom:6px; text-transform:uppercase; }
+  input { width:100%; padding:10px; border-radius:6px; border:1px solid var(--border); background:#0f172a; color:var(--text); font-size:0.95rem; margin-bottom:14px; }
+  .btn { width:100%; padding:10px; border:none; border-radius:6px; background:var(--accent); color:#0f172a; font-weight:700; font-size:0.95rem; cursor:pointer; margin-bottom:10px; }
+  .btn-danger { background:var(--danger); color:#fff; }
+  .btn-sec { background:#334155; color:var(--text); display:block; text-align:center; text-decoration:none; }
+  .net-list { margin-bottom:16px; max-height:180px; overflow-y:auto; border:1px solid var(--border); border-radius:6px; }
+  .net-item { padding:8px 12px; border-bottom:1px solid var(--border); cursor:pointer; display:flex; justify-content:space-between; font-size:0.85rem; }
+  .net-item:hover { background:#334155; }
+  .net-item:last-child { border-bottom:none; }
 </style>
 </head>
 <body>
   <div class="card">
     <h1>SpectraC6 Wi-Fi Setup</h1>
-    <p>Select a 2.4 GHz network below or enter credentials manually. Saved securely in ESP32 NVS Flash.</p>
+    <p>Select a 2.4 GHz network below or enter credentials manually. Saved securely in ESP32-C6 NVS Flash.</p>
 
     <label>Detected Networks (Click to fill)</label>
     <div class="net-list" id="netList"><div class="net-item">Loading scanned SSIDs...</div></div>
@@ -545,7 +958,7 @@ const char WIFI_CONFIG_HTML[] PROGMEM = R"rawliteral(
       <button type="submit" class="btn btn-danger">Forget Saved Wi-Fi (Field AP Mode)</button>
     </form>
 
-    <a href="/" class="btn btn-sec">Back to Scanner Dashboard</a>
+    <a href="/dashboard" class="btn btn-sec">Open Scanner Dashboard</a>
   </div>
 
 <script>
@@ -564,7 +977,14 @@ fetch('/api/status')
     aps.forEach(ap => {
       const div = document.createElement('div');
       div.className = 'net-item';
-      div.innerHTML = `<span><strong>${ap.ssid}</strong> (CH ${ap.ch})</span><span>${ap.rssi} dBm</span>`;
+      const left = document.createElement('span');
+      const strong = document.createElement('strong');
+      strong.textContent = ap.ssid;
+      left.appendChild(strong);
+      left.appendChild(document.createTextNode(` (CH ${ap.ch})`));
+      const right = document.createElement('span');
+      right.textContent = `${ap.rssi} dBm`;
+      div.append(left, right);
       div.onclick = () => { document.getElementById('ssid').value = ap.ssid; document.getElementById('pass').focus(); };
       list.appendChild(div);
     });
@@ -575,14 +995,29 @@ fetch('/api/status')
 </html>
 )rawliteral";
 
-// ===================== HTTP & PORTAL HANDLERS =====================
+// ===================== CORS & HTTP HANDLERS =====================
+void sendCorsHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+  server.sendHeader("Access-Control-Allow-Private-Network", "true");
+}
+
+void handleCorsPreflight() {
+  sendCorsHeaders();
+  server.send(204);
+}
+
 void handleRoot() {
-  // In Captive Portal mode, show Wi-Fi setup if no SSID is saved yet, otherwise dashboard
-  if (isPortalMode && savedSsid.length() == 0) {
+  if (isPortalMode) {
     server.send_P(200, "text/html", WIFI_CONFIG_HTML);
   } else {
     server.send_P(200, "text/html", INDEX_HTML);
   }
+}
+
+void handleDashboard() {
+  server.send_P(200, "text/html", INDEX_HTML);
 }
 
 void handleWifiPage() {
@@ -600,10 +1035,11 @@ void handleSaveWifi() {
   prefs.begin("c6_scanner", false);
   prefs.putString("ssid", newSsid);
   prefs.putString("pass", newPass);
+  prefs.putBool("force_ap", false);
   prefs.end();
 
   String resp = "<html><body style='font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:24px;'>"
-                "<h2>Saved Wi-Fi: " + newSsid + "</h2>"
+                "<h2>Saved Wi-Fi: " + jsonEscape(newSsid) + "</h2>"
                 "<p>Rebooting ESP32-C6 now. Reconnect to your LAN and open <b>http://" + String(MDNS_HOST) + ".local</b></p>"
                 "</body></html>";
   server.send(200, "text/html", resp);
@@ -626,14 +1062,117 @@ void handleResetWifi() {
 }
 
 void handleStatus() {
+  sendCorsHeaders();
+  server.send(200, "application/json", latestJsonPayload);
+}
+
+void handleExport() {
+  sendCorsHeaders();
+  server.sendHeader("Content-Disposition", "attachment; filename=\"spectrac6-export.json\"");
   server.send(200, "application/json", latestJsonPayload);
 }
 
 void handleTriggerScan() {
+  sendCorsHeaders();
   if (!scanInProgress) {
     runFullScanCycle();
   }
   server.send(200, "application/json", latestJsonPayload);
+}
+
+void handleVersion() {
+  sendCorsHeaders();
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  String partLabel = running ? String(running->label) : "unknown";
+  String json = "{\"app\":\"SpectraC6\""
+                ",\"version\":\"" FIRMWARE_VERSION "\""
+                ",\"build_date\":\"" __DATE__ " " __TIME__ "\""
+                ",\"chip\":\"" + String(ESP.getChipModel()) + "\""
+                ",\"sketch_size\":" + String(ESP.getSketchSize()) +
+                ",\"free_sketch_space\":" + String(ESP.getFreeSketchSpace()) +
+                ",\"partition\":\"" + partLabel + "\"}";
+  server.send(200, "application/json", json);
+}
+
+void handleGithubOta() {
+  sendCorsHeaders();
+  if (isPortalMode || WiFi.status() != WL_CONNECTED) {
+    server.send(400, "application/json", "{\"ok\":false,\"message\":\"Connect ESP32-C6 to LAN Wi-Fi first.\"}");
+    return;
+  }
+
+  otaInProgress = true;
+  setStatusLed(LED_OTA);
+
+  String targetUrl = server.hasArg("url") && server.arg("url").length() > 0 ? server.arg("url") : String(OTA_GITHUB_URL);
+
+  WiFiClientSecure client;
+  client.setInsecure(); // GitHub Releases / Fastly CDN TLS
+  client.setTimeout(15000);
+
+  httpUpdate.rebootOnUpdate(false);
+  httpUpdate.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+
+  Serial.printf("[OTA] Fetching firmware from: %s\n", targetUrl.c_str());
+  t_httpUpdate_return ret = httpUpdate.update(client, targetUrl);
+
+  // Fallback to GitHub Pages binary mirror if GitHub Release latest asset fails
+  if (ret == HTTP_UPDATE_FAILED && targetUrl == String(OTA_GITHUB_URL)) {
+    Serial.printf("[OTA] Release fetch failed (%s), trying Pages mirror: %s\n",
+                  httpUpdate.getLastErrorString().c_str(), OTA_PAGES_URL);
+    ret = httpUpdate.update(client, OTA_PAGES_URL);
+  }
+
+  if (ret == HTTP_UPDATE_OK) {
+    server.send(200, "application/json", "{\"ok\":true,\"message\":\"OTA update flashed! Rebooting into new firmware...\"}");
+    delay(1200);
+    ESP.restart();
+  } else {
+    setStatusLed(LED_ERROR);
+    String errMsg = httpUpdate.getLastErrorString();
+    Serial.printf("[OTA] Failed (%d): %s\n", httpUpdate.getLastError(), errMsg.c_str());
+    server.send(500, "application/json", "{\"ok\":false,\"message\":\"OTA failed: " + jsonEscape(errMsg) + "\"}");
+    delay(1500);
+    otaInProgress = false;
+    restoreIdleLed();
+  }
+}
+
+void handleOtaUploadDone() {
+  sendCorsHeaders();
+  bool ok = !Update.hasError();
+  server.send(ok ? 200 : 500, "text/plain", ok ? "OTA Upload OK! Rebooting..." : "OTA Upload Failed");
+  otaInProgress = false;
+  if (ok) {
+    delay(1000);
+    ESP.restart();
+  } else {
+    setStatusLed(LED_ERROR);
+    delay(1500);
+    restoreIdleLed();
+  }
+}
+
+void handleOtaUploadChunk() {
+  HTTPUpload& upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    otaInProgress = true;
+    setStatusLed(LED_OTA);
+    Serial.printf("[OTA] Upload start: %s\n", upload.filename.c_str());
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+      Update.printError(Serial);
+    }
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+      Update.printError(Serial);
+    }
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (Update.end(true)) {
+      Serial.printf("[OTA] Upload Success: %u bytes\n", upload.totalSize);
+    } else {
+      Update.printError(Serial);
+    }
+  }
 }
 
 void handleNotFound() {
@@ -647,8 +1186,9 @@ void handleNotFound() {
 
 void startCaptivePortal() {
   isPortalMode = true;
+  setStatusLed(LED_PORTAL);
   WiFi.disconnect(true);
-  WiFi.mode(WIFI_AP_STA); // AP_STA allows hosting SoftAP while scanning CH 1-13
+  WiFi.mode(WIFI_AP_STA); // Hosts SoftAP while scanning CH 1-13
   WiFi.softAP(AP_SETUP_SSID);
 
   IPAddress apIP = WiFi.softAPIP();
@@ -658,16 +1198,79 @@ void startCaptivePortal() {
                 AP_SETUP_SSID, apIP.toString().c_str());
 }
 
-void setup() {
-  Serial.begin(115200);
-  delay(1000);
-  Serial.println("\n=== SpectraC6 Booting ===");
+void enterPortalModeAndReboot() {
+  for (int i = 0; i < 4; i++) {
+    setStatusLed(LED_ERROR);
+    delay(100);
+    setStatusLed(LED_PORTAL);
+    delay(100);
+  }
+  prefs.begin("c6_scanner", false);
+  prefs.putBool("force_ap", true);
+  prefs.end();
+  Serial.println("\n[BOOT BUTTON] Entering Wi-Fi Config Portal mode...");
+  delay(200);
+  ESP.restart();
+}
 
-  // Load saved Wi-Fi credentials from NVS
-  prefs.begin("c6_scanner", true);
+void checkBootButton() {
+  bool pressed = (digitalRead(BOOT_BTN_PIN) == LOW);
+  if (pressed) {
+    if (bootPressStart == 0) {
+      bootPressStart = millis();
+      bootHandled = false;
+    } else if (!bootHandled && (millis() - bootPressStart >= BOOT_HOLD_MS)) {
+      bootHandled = true;
+      enterPortalModeAndReboot();
+    }
+  } else {
+    bootPressStart = 0;
+    bootHandled = false;
+  }
+}
+
+void checkSerialCommands() {
+  if (!Serial.available()) return;
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+  cmd.toUpperCase();
+  if (cmd == "JSON") {
+    Serial.println("#SPECTRA:" + latestJsonPayload);
+  } else if (cmd == "SCAN") {
+    if (!scanInProgress) runFullScanCycle();
+  } else if (cmd == "PORTAL") {
+    enterPortalModeAndReboot();
+  }
+}
+
+// ===================== SETUP & LOOP =====================
+void setup() {
+  pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
+  setStatusLed(LED_BOOT);
+
+  Serial.begin(115200);
+  delay(800);
+  Serial.println("\n=== SpectraC6 v" FIRMWARE_VERSION " Booting ===");
+
+  // Load saved Wi-Fi credentials & one-shot force_ap flag from NVS
+  prefs.begin("c6_scanner", false);
   savedSsid = prefs.getString("ssid", "");
   savedPass = prefs.getString("pass", "");
+  bool forceAp = prefs.getBool("force_ap", false);
+  if (forceAp) prefs.putBool("force_ap", false);
   prefs.end();
+
+  // Also allow holding BOOT right after power-on for 1.5s to enter config mode
+  if (digitalRead(BOOT_BTN_PIN) == LOW) {
+    unsigned long t0 = millis();
+    while (digitalRead(BOOT_BTN_PIN) == LOW && millis() - t0 < 1500) {
+      delay(50);
+    }
+    if (digitalRead(BOOT_BTN_PIN) == LOW) {
+      forceAp = true;
+      Serial.println("[BOOT] Held at startup -> Entering Config Portal.");
+    }
+  }
 
   WiFi.mode(WIFI_STA);
   wifi_country_t country = {
@@ -678,7 +1281,7 @@ void setup() {
   };
   esp_wifi_set_country(&country);
 
-  if (savedSsid.length() > 0) {
+  if (!forceAp && savedSsid.length() > 0) {
     Serial.printf("Connecting to saved Wi-Fi: %s", savedSsid.c_str());
     WiFi.begin(savedSsid.c_str(), savedPass.c_str());
 
@@ -686,10 +1289,12 @@ void setup() {
     while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 10000) {
       delay(500);
       Serial.print(".");
+      checkBootButton();
     }
 
     if (WiFi.status() == WL_CONNECTED) {
       isPortalMode = false;
+      setStatusLed(LED_IDLE_LAN);
       Serial.printf("\n[LAN MODE] Connected! IP: http://%s | mDNS: http://%s.local\n",
                     WiFi.localIP().toString().c_str(), MDNS_HOST);
       if (MDNS.begin(MDNS_HOST)) {
@@ -700,38 +1305,59 @@ void setup() {
       startCaptivePortal();
     }
   } else {
-    Serial.println("No Wi-Fi credentials in NVS -> Starting Captive Portal.");
+    Serial.println("Entering Captive Portal Wi-Fi Setup.");
     startCaptivePortal();
   }
 
   // Initialize BLE Scanner
-  BLEDevice::init("");
-  pBLEScan = BLEDevice::getScan();
-  pBLEScan->setActiveScan(BLE_ACTIVE_SCAN);
-  pBLEScan->setInterval(100);
-  pBLEScan->setWindow(99);
+  BLE.begin("");
+  BLEScan bleScan = BLE.getScan();
+  bleScan.setActiveScan(BLE_ACTIVE_SCAN);
+  bleScan.setInterval(100);
+  bleScan.setWindow(99);
+  bleScan.setFilterDuplicates(true);
 
-  // Register HTTP Routes
+  // Register HTTP Routes & CORS preflight
   server.on("/", HTTP_GET, handleRoot);
+  server.on("/dashboard", HTTP_GET, handleDashboard);
   server.on("/wifi", HTTP_GET, handleWifiPage);
   server.on("/save", HTTP_POST, handleSaveWifi);
   server.on("/reset", HTTP_POST, handleResetWifi);
   server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/status", HTTP_OPTIONS, handleCorsPreflight);
+  server.on("/api/export", HTTP_GET, handleExport);
+  server.on("/api/export", HTTP_OPTIONS, handleCorsPreflight);
   server.on("/api/scan", HTTP_GET, handleTriggerScan);
+  server.on("/api/scan", HTTP_OPTIONS, handleCorsPreflight);
+  server.on("/api/version", HTTP_GET, handleVersion);
+  server.on("/api/version", HTTP_OPTIONS, handleCorsPreflight);
+  server.on("/api/ota/github", HTTP_POST, handleGithubOta);
+  server.on("/api/ota/github", HTTP_OPTIONS, handleCorsPreflight);
+  server.on("/api/ota/upload", HTTP_POST, handleOtaUploadDone, handleOtaUploadChunk);
+  server.on("/api/ota/upload", HTTP_OPTIONS, handleCorsPreflight);
   server.onNotFound(handleNotFound);
   server.begin();
 
-  // Run initial scan so the portal/dashboard immediately has live Wi-Fi & BLE data
+  // Initial scan cycle
   runFullScanCycle();
 }
 
 void loop() {
   if (isPortalMode) {
     dnsServer.processNextRequest();
+    if (!scanInProgress && !otaInProgress && millis() - lastPortalBlink > 700) {
+      lastPortalBlink = millis();
+      portalLedPhase = !portalLedPhase;
+      if (portalLedPhase) setLedColor(44, 20, 0);
+      else                setLedColor(8, 3, 0);
+    }
   }
-  server.handleClient();
 
-  if (millis() - lastScanTime >= SCAN_INTERVAL_MS && !scanInProgress) {
+  server.handleClient();
+  checkBootButton();
+  checkSerialCommands();
+
+  if (!otaInProgress && millis() - lastScanTime >= SCAN_INTERVAL_MS && !scanInProgress) {
     runFullScanCycle();
   }
 }

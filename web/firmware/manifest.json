@@ -1,0 +1,16 @@
+{
+  "name": "SpectraC6 (ESP32-C6 SuperMini)",
+  "version": "0.2.0",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-C6",
+      "parts": [
+        { "path": "SpectraC6.ino.bootloader.bin", "offset": 0 },
+        { "path": "SpectraC6.ino.partitions.bin", "offset": 32768 },
+        { "path": "boot_app0.bin", "offset": 57344 },
+        { "path": "SpectraC6.ino.bin", "offset": 65536 }
+      ]
+    }
+  ]
+}
