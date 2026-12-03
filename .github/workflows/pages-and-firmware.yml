@@ -143,6 +143,7 @@ jobs:
             release-assets/boot_app0.bin
 
   deploy-pages:
+    if: github.ref == 'refs/heads/main'
     needs: build-firmware
     runs-on: ubuntu-latest
     environment:
