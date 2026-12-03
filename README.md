@@ -108,6 +108,7 @@ arduino-cli upload \
 - [ADR-0002: `min_spiffs` 1.9 MB OTA Partitioning & Dual Update Paths](docs/adr/0002-partition-scheme-min-spiffs-and-ota.md)
 - [ADR-0003: Time-Multiplexed Raw IEEE 802.15.4 Promiscuous Scanning](docs/adr/0003-ieee802154-promiscuous-scanning.md)
 - [ADR-0004: Client-Side SQLite Persistence on GitHub Pages](docs/adr/0004-client-side-sqlite-persistence.md)
+- [ADR-0005: Autonomous C6 RAM History Buffering & Passive Scanning](docs/adr/0005-autonomous-ram-buffering-and-passive-scanning.md)
 
 ## License
 

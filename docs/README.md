@@ -17,3 +17,4 @@
 | [ADR-0002](adr/0002-partition-scheme-min-spiffs-and-ota.md) | `min_spiffs` 1.9 MB OTA Partitioning & Dual Update Paths | Accepted |
 | [ADR-0003](adr/0003-ieee802154-promiscuous-scanning.md) | Time-Multiplexed Raw IEEE 802.15.4 Promiscuous Scanning | Accepted |
 | [ADR-0004](adr/0004-client-side-sqlite-persistence.md) | Client-Side SQLite Persistence on GitHub Pages | Accepted |
+| [ADR-0005](adr/0005-autonomous-ram-buffering-and-passive-scanning.md) | Autonomous C6 RAM History Buffering & Passive Scanning | Accepted |

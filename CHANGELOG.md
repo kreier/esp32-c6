@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **Autonomous C6 RAM History Buffering (~70 KB static buffers, zero PC needed):**
+  - **10-Minute Channel Congestion (`1,008` slots = 7 days):** Averages Wi-Fi CH 1–13 APs and 802.15.4 CH 11–26 activity every 10 minutes.
+  - **10-Minute Environmental Sensor Averages (`1,008` slots):** Averages Xiaomi/Qingping/PVVX temperature, humidity, battery, and RSSI 6×/hour.
+  - **Daily Battery Averages (`256` slots):** Tracks daily mean battery percentage per sensor on both C6 and SQLite.
+  - **Unique Wi-Fi (`128`) & 802.15.4 (`64`) Registries:** Stores one entry per station/node showing `Live` vs. `Last Seen`, peak RSSI, and sighting/packet counts.
+  - **SNTP UTC Time Sync:** Synchronizes wall-clock epoch timestamps when connected to LAN Wi-Fi (`configTime`), with relative uptime reconstruction offline.
+  - Streamed JSON endpoints `/api/history`, updated `/api/export` (full snapshot + C6 history), and USB Serial `HIST` / `ACTIVE` commands.
+- **Passive-by-Default Eco Scanning (`/api/mode`):**
+  - Background scans use passive Wi-Fi (`passive=true`) and passive BLE (`setActiveScan(false)`) to eliminate probe/scan-request RF pollution while still receiving environmental sensor broadcasts; **Scan Now (Active)** triggers on-demand active scans for `SCAN_RSP` names and extra UUIDs.
+- **Richer BLE Telemetry:**
+  - Reports BLE PHY (`1M`, `2M`, `Coded`), PDU class (`Legacy`, `Extended`, `Periodic`), advertising event type, address type (`Public` vs `Random`), TX power, GAP appearance, and Service UUIDs.
+- **SpectraC6 Studio Updates (`web/`):**
+  - **Custom Sensor Names:** Rename any environmental sensor MAC (`sensor_aliases` table in SQLite), displayed across Live cards, BLE table, dropdowns, and charts.
+  - **SQLite Size & Storage Metrics:** Displays exact `.sqlite` byte size, `page_count × page_size`, free pages, and per-table counts.
+  - **10-Min Channel Congestion & Daily Battery Views** + **Sync C6 History** button (HTTP and USB Serial).
+- **ADR-0005:** Documented autonomous RAM buffering and passive-by-default scanning.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added
